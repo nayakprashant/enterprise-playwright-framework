@@ -9,12 +9,15 @@ This framework follows a clean architecture with clear separation of concerns:
 ```
 enterprise-playwright-framework/
 ├── config/          # Environment-specific configurations
+├── constants/       # Centralized constants (e.g., API endpoint definitions)
 ├── pages/           # Page objects representing application pages
-├── helpers/         # Generic helper functions for Playwright interactions
+├── helpers/         # Generic helper functions for Playwright interactions and API calls
 ├── tests/           # Test files
-├── test-data/       # Test data files (CSV, JSON, etc.)
+├── test-data/       # Test data files (CSV, JSON payloads, etc.)
 ├── test-cases/      # Manual test cases and codegen files for AI-assisted test generation
 ├── ai_prompts/      # AI prompt templates for test generation
+├── docs/            # Implementation guides
+├── .devin/skills/   # Agent skills (e.g., API test generation)
 ├── .gitignore       # Git ignore file
 └── playwright.config.ts  # Playwright configuration
 ```
@@ -35,7 +38,7 @@ Each environment configuration can define:
 - `defaultTimeout` - Default timeout for element interactions
 - `testTimeout` - Maximum timeout for test execution
 - `globalTimeout` - Global timeout for test suite
-- Additional environment-specific properties
+- Additional environment-specific properties (e.g., `apiKey` for API authentication headers)
 
 ### Running Tests on Different Environments
 
@@ -140,6 +143,19 @@ const password = testData[1];
 const expectedUserName = testData[2];
 ```
 
+### JSON Reader Helper
+
+The framework includes a JSON reader helper located in `helpers/jsonReader.ts` for loading JSON files such as API request payloads:
+
+- `jsonRead<T>(jsonFilePath)` - Reads and parses a JSON file (path relative to project root or absolute)
+
+Usage in tests:
+```typescript
+import { jsonRead } from '../helpers/jsonReader';
+
+const payload = jsonRead('./test-data/payloads/login.json');
+```
+
 ### Timeout Override
 
 All helper functions accept an optional `timeout` parameter:
@@ -151,6 +167,122 @@ await click(button);
 // Override with custom timeout
 await click(button, 10000);
 ```
+
+## API Testing
+
+The framework supports API testing through wrapper functions that delegate to Playwright's `APIRequestContext` (the `request` test fixture). Tests never call Playwright request methods directly.
+
+### API Endpoint Definitions
+
+All API endpoints are defined centrally in `constants/apiEndpoints.ts`. Each endpoint specifies the HTTP method and path. The base URL is resolved from `apiUrl` in the environment configuration.
+
+```typescript
+export const API_ENDPOINTS = {
+  USERS: {
+    LIST:      { method: 'GET', path: '/api/users' },
+    GET_BY_ID: { method: 'GET', path: '/api/users/{id}' },
+  },
+} as const;
+```
+
+Use `{placeholder}` segments in paths for path parameters (e.g., `/api/users/{id}`).
+
+### API Helper Functions
+
+API wrapper functions are located in `helpers/apiHelper.ts`:
+
+- `apiGet(request, endpoint, options?)` - Send a GET request
+- `apiPost(request, endpoint, options?)` - Send a POST request
+- `apiPut(request, endpoint, options?)` - Send a PUT request
+- `apiPatch(request, endpoint, options?)` - Send a PATCH request
+- `apiDelete(request, endpoint, options?)` - Send a DELETE request
+- `apiHead(request, endpoint, options?)` - Send a HEAD request
+
+All wrappers:
+
+- Accept the `request` fixture as the first parameter
+- Accept an endpoint definition from `constants/apiEndpoints.ts`
+- Accept optional `ApiCallOptions` (Playwright fetch options like `data`, `params`, `headers`, `timeout`, plus `pathParams` for `{placeholder}` substitution)
+- Return the raw `APIResponse` for assertions in the test
+- Log the method, URL, and response status to the console
+
+### JSON Payloads
+
+API request payloads are stored as JSON files under `test-data/payloads/` (create the folder and files as needed) and loaded with the `jsonRead` helper from `helpers/jsonReader.ts`:
+
+```typescript
+import { jsonRead } from '../helpers/jsonReader';
+
+const payload = jsonRead('./test-data/payloads/login.json');
+```
+
+### Example API Test
+
+API test specs live in `tests/api/` (named `*.api.spec.ts`) and run under the dedicated `api` project — no browser is launched for them.
+
+```typescript
+import { test, expect } from '@playwright/test';
+import { API_ENDPOINTS } from '../../constants/apiEndpoints';
+import { apiGet, apiPost } from '../../helpers/apiHelper';
+import { jsonRead } from '../../helpers/jsonReader';
+import { getConfig } from '../../config';
+
+test.describe('Users API', () => {
+  // Environment-specific credentials/headers come from config, not hardcoded
+  const headers = { 'x-api-key': getConfig().apiKey };
+
+  test('should match user details for a randomly selected user', async ({ request }) => {
+    // Step 1: GET /api/users?page=2 — extract a random user from the list
+    const listResponse = await apiGet(request, API_ENDPOINTS.USERS.LIST, {
+      params: { page: 2 },
+      headers,
+    });
+    expect(listResponse.status()).toBe(200);
+    const users = (await listResponse.json()).data;
+    const selectedUser = users[Math.floor(Math.random() * users.length)];
+
+    // Step 2: chained call — GET /api/users/{id} and compare fields
+    const detailResponse = await apiGet(request, API_ENDPOINTS.USERS.GET_BY_ID, {
+      pathParams: { id: selectedUser.id },
+      headers,
+    });
+    expect(detailResponse.status()).toBe(200);
+    const detail = (await detailResponse.json()).data;
+    expect(detail.id).toBe(selectedUser.id);
+    expect(detail.email).toBe(selectedUser.email);
+    expect(detail.first_name).toBe(selectedUser.first_name);
+    expect(detail.last_name).toBe(selectedUser.last_name);
+  });
+
+  // Requires a POST endpoint (e.g. USERS.CREATE) registered in constants/apiEndpoints.ts
+  test('should create a resource', async ({ request }) => {
+    const payload = jsonRead('./test-data/payloads/create-user.json');
+
+    const response = await apiPost(request, API_ENDPOINTS.USERS.CREATE, {
+      data: payload,
+    });
+
+    expect(response.status()).toBe(201);
+  });
+});
+```
+
+### Request Chaining
+
+Values extracted from one response can feed the next API call — pass them via `headers`, `pathParams`, `params`, or `data`:
+
+```typescript
+// Auth token chaining: login once, reuse the token
+const loginRes = await apiPost(request, API_ENDPOINTS.AUTH.LOGIN, { data: payload });
+const { token } = await loginRes.json();
+
+const res = await apiGet(request, API_ENDPOINTS.USERS.GET_BY_ID, {
+  pathParams: { id: '2' },
+  headers: { Authorization: `Bearer ${token}` },
+});
+```
+
+For setup shared across multiple tests (e.g. login in `test.beforeAll`), see `tests/api/reqres-users.api.spec.ts` and `docs/api-testing-guide.md` for full patterns.
 
 ## Writing Tests
 
@@ -274,6 +406,12 @@ npx playwright test katalon-cms-login-incorrect-password.spec.ts
 
 # Run tests on specific browser
 npx playwright test --project=chromium
+
+# Run only API tests (no browser is launched)
+npx playwright test --project=api
+
+# Run a specific API spec
+npx playwright test tests/api/reqres-users.api.spec.ts --project=api
 ```
 
 ## Adding a New Environment
@@ -314,23 +452,22 @@ const environments: Record<string, EnvironmentConfig> = {
 - **Clear separation**: Test logic, page objects (locators), configuration, and utilities are separated
 - **Minimal abstraction**: Helpers are lightweight wrappers around Playwright's native functionality
 - **Readability**: Tests focus on business scenarios using helper functions
-- **Extensibility**: Easy to add new features (API testing, database integration, etc.)
+- **Extensibility**: Easy to add new features (database integration, etc.)
 - **No hardcoding**: Environment-specific values are in configuration files
 - **TypeScript best practices**: Strong typing throughout the framework
 - **Page objects as locators**: Page objects contain only locators, not action methods
 - **Role-based locators**: Prefer role-based locators (e.g., `getByRole`) over XPath/CSS selectors for better maintainability
 - **Automatic logging**: Helper functions include console logging for debugging and traceability
 - **Consistent pattern**: Locators accessed as `objectName.memberName` for uniform usage
-- **Test data externalization**: Test data stored in external files (CSV) rather than hardcoded
+- **Test data externalization**: Test data stored in external files (CSV, JSON) rather than hardcoded
 - **Test hooks**: Proper use of beforeAll, afterAll, beforeEach, afterEach for setup and teardown
 
 ## Test Data Management
 
-Test data files are stored in the `test-data/` folder. The framework supports CSV files for test data management:
+Test data files are stored in the `test-data/` folder:
 
-- **data.csv** - Contains test data with identifiers for easy lookup
-- CSV format: First column is the test identifier, remaining columns are data values
-- Use the `csvRead` helper to retrieve data based on test identifier
+- **data.csv** - UI test data with identifiers for easy lookup (CSV format: first column is the test identifier, remaining columns are data values; use the `csvRead` helper)
+- **payloads/*.json** - API request payloads loaded via the `jsonRead` helper (create the folder and files as needed)
 
 ## Test Cases Folder
 
@@ -354,7 +491,11 @@ The framework currently includes the following test suites:
 - **katalon-cms-login.spec.ts** - Tests for successful login with valid credentials
 - **katalon-cms-login-incorrect-password.spec.ts** - Tests for error message display with incorrect password
 
-Both test suites use the HomePage, CommonPage, and LoginPage objects with role-based locators and read test data from CSV files.
+Both UI test suites use the HomePage, CommonPage, and LoginPage objects with role-based locators and read test data from CSV files.
+
+API test suites live in `tests/api/` and run under the `api` project (no browser):
+
+- **tests/api/reqres-users.api.spec.ts** - ReqRes API tests: get user by id, and a chained list→detail scenario that picks a random user and validates id/email/name fields
 
 ## AI Prompts
 
@@ -457,14 +598,34 @@ npx playwright test tests/katalon-cms-login-incorrect-password.spec.ts
 - **Configuration Integration**: Uses framework's configuration system
 - **Consistent Patterns**: Follows the framework's coding conventions and test structure
 
+### API Test Generation Skill
+
+The `.devin/skills/api-test/SKILL.md` skill generates API tests using the framework's API layer (`constants/apiEndpoints.ts`, `helpers/apiHelper.ts`, `helpers/jsonReader.ts`).
+
+**What it does:**
+
+- Registers the endpoint in `constants/apiEndpoints.ts` (method + path, `{placeholder}` for path params)
+- Creates JSON payload files under `test-data/payloads/` when a request body is needed
+- Creates the spec in `tests/api/*.api.spec.ts` using only the `apiGet`/`apiPost`/etc. wrappers and the `request` fixture
+- Supports request chaining (tokens, created ids passed between calls) and shared setup via `test.beforeAll`
+- Runs `npx playwright test --project=api` and fixes failures
+
+**How to use it:** invoke `/api-test` in Devin and provide the API details — URL/path, HTTP method, request body, headers, and expected validations. Anything missing, the skill will ask for.
+
+```text
+/api-test GET https://reqres.in/api/users?page=2 then GET /api/users/{id}
+validate id, email, first_name, last_name match. Header: x-api-key: <key>
+```
+
+A standalone implementation guide for replicating this API layer in other projects is available at `docs/api-testing-guide.md`.
+
 ## Future Enhancements
 
 The framework is designed to accommodate future features:
 
-- API testing helpers
 - Database integration utilities
 - Custom test execution strategies
 - Enhanced reporting
 - AI-powered test generation
-- Test data management (additional formats: JSON, YAML)
+- Test data management (additional formats: YAML)
 - Parallel execution strategies
